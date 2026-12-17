@@ -97,6 +97,19 @@ node server.js                  # http://localhost:3000
 `recommendation-service`; the dashboard's own requests then time out and open the breaker
 (about 30s). Click **Stop Latency** and it closes again.
 
+## Distributed tracing (Zipkin)
+
+Start Zipkin before the services, either with Docker or with the
+[Zipkin jar](https://zipkin.io/pages/quickstart.html):
+
+```bash
+docker run -d -p 9411:9411 openzipkin/zipkin
+```
+
+Then call `http://localhost:8080/gateway/recommendations/U100`, open `http://localhost:9411`
+and click **Run Query**. One trace should span `api-gateway`, `recommendation-service`
+and `inventory-service`.
+
 ## Resilience settings (recommendation route)
 
 | Pattern | Setting | When it triggers |

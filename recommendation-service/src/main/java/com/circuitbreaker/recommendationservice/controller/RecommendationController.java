@@ -2,12 +2,18 @@ package com.circuitbreaker.recommendationservice.controller;
 
 import com.circuitbreaker.recommendationservice.model.Recommendation;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cloud.client.ServiceInstance;
+import org.springframework.cloud.client.loadbalancer.LoadBalancerClient;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 
@@ -26,8 +32,19 @@ public class RecommendationController {
 
     private final LatencyController latency;
 
-    public RecommendationController(LatencyController latency) {
+    private final LoadBalancerClient loadBalancer;
+    private final RestClient restClient;
+
+    // The injected builder is what carries the trace ID on to inventory-service.
+    public RecommendationController(LatencyController latency,
+                                    LoadBalancerClient loadBalancer,
+                                    RestClient.Builder builder) {
         this.latency = latency;
+        this.loadBalancer = loadBalancer;
+        SimpleClientHttpRequestFactory factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(Duration.ofSeconds(1));
+        factory.setReadTimeout(Duration.ofSeconds(1));
+        this.restClient = builder.requestFactory(factory).build();
     }
 
     /** Normal, fast path — what the Gateway calls in the happy path. */
@@ -37,8 +54,27 @@ public class RecommendationController {
         return Map.of(
                 "servedBy", "recommendation-service:" + port,
                 "userId", userId,
-                "recommendations", RECS
+                "recommendations", RECS,
+                "stock", fetchStock()
         );
+    }
+
+    /** Stock levels from inventory-service; empty if it cannot be reached. */
+    private Object fetchStock() {
+        ServiceInstance inventory = loadBalancer.choose("inventory-service");
+        if (inventory == null) {
+            return List.of();
+        }
+        try {
+            Map<?, ?> body = restClient.get()
+                    .uri(inventory.getUri() + "/api/inventory")
+                    .retrieve()
+                    .body(Map.class);
+            Object stock = body == null ? null : body.get("stock");
+            return stock == null ? List.of() : stock;
+        } catch (RestClientException e) {
+            return List.of();
+        }
     }
 
     /**
