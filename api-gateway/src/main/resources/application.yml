@@ -13,6 +13,17 @@ resilience4j:
     instances:
       recommendationCB:
         timeout-duration: 3s
+  ratelimiter:
+    instances:
+      recommendations:
+        limit-for-period: 10
+        limit-refresh-period: 1s
+        timeout-duration: 0
+  bulkhead:
+    instances:
+      recommendations:
+        max-concurrent-calls: 5
+        max-wait-duration: 0
 
 server:
   port: 8080
@@ -22,12 +33,6 @@ spring:
     name: api-gateway
   cloud:
     gateway:
-      discovery:
-        locator:
-          # Also allows calling a service directly as /PRODUCT-SERVICE/api/products
-          # for quick debugging, in addition to the explicit routes below.
-          enabled: true
-          lower-case-service-id: true
       routes:
         - id: product-service-route
           uri: lb://PRODUCT-SERVICE
@@ -51,14 +56,21 @@ spring:
             - Path=/gateway/recommendations/**
           filters:
             - RewritePath=/gateway/recommendations/(?<segment>.*), /api/recommendations/$\{segment}
+            # Order matters: rejected calls never reach the breaker, so they
+            # don't count as Recommendation Engine failures.
+            - name: ResilienceGuard
+              args:
+                name: recommendations
             - name: CircuitBreaker
               args:
                 name: recommendationCB
-                
-            - name: CircuitBreaker
-              args:
-                name: recommendationCB
-                fallbackUri: forward:/fallback/recommendations       
+                fallbackUri: forward:/fallback/recommendations
+                statusCodes:
+                  - "500"
+                  - "502"
+                  - "503"
+                  - "504"
+
 eureka:
   client:
     service-url:
@@ -67,10 +79,13 @@ eureka:
     prefer-ip-address: true
 
 management:
+  health:
+    circuitbreakers:
+      enabled: true
   endpoints:
     web:
       exposure:
-        include: health,info,gateway,circuitbreakers,circuitbreakerevents
+        include: health,info,gateway,circuitbreakers,circuitbreakerevents,ratelimiters,bulkheads
   endpoint:
     health:
       show-details: always

@@ -24,9 +24,16 @@ public class RecommendationController {
     @Value("${server.port}")
     private String port;
 
+    private final LatencyController latency;
+
+    public RecommendationController(LatencyController latency) {
+        this.latency = latency;
+    }
+
     /** Normal, fast path — what the Gateway calls in the happy path. */
     @GetMapping("/{userId}")
     public Map<String, Object> getRecommendations(@PathVariable String userId) {
+        latency.apply();
         return Map.of(
                 "servedBy", "recommendation-service:" + port,
                 "userId", userId,

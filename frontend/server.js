@@ -3,20 +3,26 @@ const fs = require('fs');
 const path = require('path');
 
 const PORT = 3000;
-const ROOT = __dirname;
-const DATA_FILE = path.join(ROOT, 'data', 'dashboard.json');
-const STORE_FILE = path.join(ROOT, 'data', 'store.json');
+const ROOT = path.join(__dirname, 'dist'); // created by `npm run build`
+const STORE_FILE = path.join(__dirname, 'data', 'store.json');
 
 const BACKEND_TARGETS = {
   eureka: 'http://localhost:8761',
-  gateway: 'http://localhost:8080/gateway/products/top-sellers',
+  gateway: 'http://localhost:8080/actuator/health',
   products: 'http://localhost:8081/api/products/top-sellers',
   inventory: 'http://localhost:8082/api/inventory',
-  recommendation: 'http://localhost:8083/api/recommendations/U100'
+  recommendation: 'http://localhost:8083/actuator/health'
+};
+
+// Storefront data, always fetched through the Gateway.
+const LIVE_TARGETS = {
+  products: 'http://localhost:8080/gateway/products',
+  inventory: 'http://localhost:8080/gateway/inventory',
+  recommendations: 'http://localhost:8080/gateway/recommendations/U100'
 };
 
 const CIRCUIT_BREAKER_URL = 'http://localhost:8080/actuator/circuitbreakers';
-const CHAOS_SLOW_URL = 'http://localhost:8080/gateway/recommendations/U100/slow?delayMs=6000';
+const LATENCY_URL = 'http://localhost:8083/chaos/latency';
 
 function sendJson(res, statusCode, payload) {
   res.writeHead(statusCode, { 'Content-Type': 'application/json' });
@@ -57,16 +63,14 @@ function proxyToBackend(url, res) {
     });
 
     backendRes.on('end', () => {
+      const code = backendRes.statusCode || 502;
+      let payload = body;
       try {
-        const json = JSON.parse(body);
-        sendJson(res, backendRes.statusCode || 200, {
-          status: json.servedBy || 'UP',
-          payload: json
-        });
+        payload = JSON.parse(body);
       } catch (error) {
-        res.writeHead(backendRes.statusCode || 200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'UP', payload: body }));
+        // Eureka's home page is HTML, so keep it as text.
       }
+      sendJson(res, code, { status: code < 400 ? 'UP' : 'DOWN', payload });
     });
   });
 
@@ -88,7 +92,8 @@ function proxyCircuitBreakerState(res) {
     backendRes.on('end', () => {
       try {
         const json = JSON.parse(body);
-        const breaker = (json.circuitBreakers || []).find((cb) => cb.name === 'recommendationCB');
+        // Resilience4j 2.x returns an object keyed by breaker name.
+        const breaker = (json.circuitBreakers || {}).recommendationCB;
         sendJson(res, 200, {
           status: breaker ? breaker.state : 'UNKNOWN',
           payload: breaker || null
@@ -104,53 +109,20 @@ function proxyCircuitBreakerState(res) {
   });
 }
 
-// Fires one slow call at the recommendation route through the Gateway.
-// Used by the dashboard's "Trigger Chaos" button so a reviewer can generate
-// failing calls without opening Postman or a second terminal.
-function triggerChaosCall(res) {
-  const target = new URL(CHAOS_SLOW_URL);
-  const startedAt = Date.now();
-
-  const request = http.get(target, (backendRes) => {
-    let body = '';
-
-    backendRes.on('data', (chunk) => {
-      body += chunk;
-    });
-
-    backendRes.on('end', () => {
-      sendJson(res, 200, {
-        triggered: true,
-        httpStatus: backendRes.statusCode,
-        elapsedMs: Date.now() - startedAt,
-        note: 'Check the Circuit Breaker card above — repeated triggers should eventually flip it to OPEN.'
-      });
-    });
+// Reads (GET) or changes (POST) the artificial delay in recommendation-service.
+function proxyLatency(req, url, res) {
+  const delayMs = Number(url.searchParams.get('delayMs')) || 0;
+  const target = req.method === 'POST' ? `${LATENCY_URL}?delayMs=${delayMs}` : LATENCY_URL;
+  const request = http.request(target, { method: req.method }, (backendRes) => {
+    res.writeHead(backendRes.statusCode, { 'Content-Type': 'application/json' });
+    backendRes.pipe(res);
   });
-
-  request.on('error', (err) => {
-    sendJson(res, 200, {
-      triggered: true,
-      httpStatus: null,
-      elapsedMs: Date.now() - startedAt,
-      note: 'Call failed at the network level: ' + err.message
-    });
-  });
+  request.on('error', () => sendJson(res, 503, { message: 'Recommendation service unreachable' }));
+  request.end();
 }
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost:' + PORT);
-
-  if (url.pathname === '/api/dashboard') {
-    fs.readFile(DATA_FILE, 'utf8', (err, data) => {
-      if (err) {
-        sendJson(res, 500, { error: 'dashboard.json not found' });
-        return;
-      }
-      sendJson(res, 200, JSON.parse(data));
-    });
-    return;
-  }
 
   if (url.pathname === '/api/store') {
     fs.readFile(STORE_FILE, 'utf8', (err, data) => {
@@ -168,8 +140,18 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  if (url.pathname === '/api/chaos/trigger' && req.method === 'POST') {
-    triggerChaosCall(res);
+  if (url.pathname === '/api/chaos/latency') {
+    proxyLatency(req, url, res);
+    return;
+  }
+
+  if (url.pathname.startsWith('/api/live/')) {
+    const target = LIVE_TARGETS[url.pathname.slice('/api/live/'.length)];
+    if (!target) {
+      sendJson(res, 404, { status: 'DOWN', message: 'Unknown resource' });
+      return;
+    }
+    proxyToBackend(target, res);
     return;
   }
 
@@ -196,5 +178,5 @@ const server = http.createServer((req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Frontend dashboard running at http://localhost:${PORT}`);
-  console.log('Demo data is served from frontend/data/dashboard.json');
+  if (!fs.existsSync(ROOT)) console.log('No build found. Run: npm run build');
 });

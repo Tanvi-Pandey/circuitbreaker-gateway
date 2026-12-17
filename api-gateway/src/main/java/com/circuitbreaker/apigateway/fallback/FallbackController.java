@@ -24,7 +24,10 @@ public class FallbackController {
         Map<String, Object> body = Map.of(
                 "source", "fallback-gateway",
                 "message", "Recommendation Engine is temporarily unavailable — showing cached top sellers instead.",
-                "recommendations", List.of("PROD-101", "PROD-102", "PROD-103"),
+                "recommendations", List.of(
+                        Map.of("productId", "P001", "reason", "Top seller"),
+                        Map.of("productId", "P002", "reason", "Top seller"),
+                        Map.of("productId", "P005", "reason", "Top seller")),
                 "servedBy", "api-gateway-fallback",
                 "timestamp", Instant.now().toString()
         );

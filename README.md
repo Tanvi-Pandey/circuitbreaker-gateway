@@ -1,10 +1,13 @@
 # CircuitBreaker — Cloud-Native E-Commerce API Gateway
 **Project 3 · Microservices Architecture & Cloud-Native Resilience**
 
-## Week 1 deliverables (this build)
+## Features
 - ✅ Service Registry (Netflix Eureka)
 - ✅ 3 microservices: Product, Inventory, Recommendation
 - ✅ API Gateway (Spring Cloud Gateway) routing to all three via service discovery
+- ✅ Circuit breaker, 3s timeout, rate limiter and bulkhead on the recommendation route
+- ✅ Fallback response when the Recommendation Engine is unavailable
+- ✅ Web dashboard (`frontend/`, React)
 
 ## Architecture
 
@@ -81,16 +84,48 @@ cd api-gateway && mvn spring-boot:run
    handled it — useful for proving the request actually hopped through the
    Gateway to a dynamically discovered backend, not a hardcoded URL.
 
-4. **Simulate the Black-Friday overload** (sets up Week 2):
-   - `GET http://localhost:8080/gateway/recommendations/U100/slow?delayMs=6000`
-     This hangs for 6 seconds — today it just makes the caller wait; next
-     week a Resilience4j Circuit Breaker + Timeout on this route will fail
-     fast and return a fallback instead.
+## Dashboard
 
-## Next (Week 2)
-- Wrap the recommendation-service route in a Resilience4j `CircuitBreaker`,
-  `TimeLimiter`, `Bulkhead`, and `RateLimiter`.
-- Add a `/fallback/recommendations` endpoint on the Gateway returning a
-  cached/static response (e.g. static "Top Sellers") when the breaker is open.
-- Build the React monitoring dashboard against the Gateway's
-  `/actuator/health` and Resilience4j metrics endpoints.
+```bash
+cd frontend
+npm install                     # first time only
+npm run build                   # after any change to src/
+node server.js                  # http://localhost:3000
+```
+
+**Latency demo:** click **Trigger Latency** on the dashboard. It adds a 6s delay inside
+`recommendation-service`; the dashboard's own requests then time out and open the breaker
+(about 30s). Click **Stop Latency** and it closes again.
+
+## Resilience settings (recommendation route)
+
+| Pattern | Setting | When it triggers |
+|---|---|---|
+| Timeout | 3s | Fallback response |
+| Circuit breaker | 50% failures over the last 10 calls, minimum 5 | Opens for 10s, then half-open with 3 trial calls |
+| Rate limiter | 10 requests per second | HTTP 429 |
+| Bulkhead | 5 concurrent calls | HTTP 503 |
+
+## Black-Friday simulation runbook
+
+```bash
+GW=http://localhost:8080
+SLOW="$GW/gateway/recommendations/U100/slow?delayMs=6000"
+
+# 1. Healthy call: served by recommendation-service
+curl "$GW/gateway/recommendations/U100"
+
+# 2. Five slow calls: each returns the fallback after about 3s
+for i in 1 2 3 4 5; do curl -s "$SLOW"; echo; done
+
+# 3. Breaker state should be OPEN (check within 10s)
+curl "$GW/actuator/circuitbreakers"
+
+# 4. Bulkhead (wait until the breaker has recovered first): expect some 503s
+for i in $(seq 8); do curl -s -o /dev/null -w "%{http_code}\n" "$SLOW" & done; wait
+
+# 5. Rate limiter: expect some 429s
+for i in $(seq 30); do curl -s -o /dev/null -w "%{http_code}\n" "$GW/gateway/recommendations/U100" & done; wait
+```
+
+After step 2 the breaker goes half-open after 10s. Three successful healthy calls close it.
